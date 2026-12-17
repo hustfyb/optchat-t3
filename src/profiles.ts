@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
-import { createConnection, createServer } from 'node:net';
+import { createConnection, createServer, type Server } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { record } from './core/cache.ts';
@@ -82,13 +82,14 @@ export function applyConfig(dir: string, config: ProfileConfig, patch: Partial<P
   saveConfig(dir, { ...config, ...patch });
   Object.assign(config, patch);
 }
-function modelChoice(value: unknown): value is ModelChoice {
-  return record(value) && typeof value.provider === 'string' && typeof value.model === 'string'
+export function isModelChoice(value: unknown): value is ModelChoice {
+  return record(value) && typeof value.provider === 'string' && value.provider.length > 0
+    && typeof value.model === 'string' && value.model.length > 0
     && THINKING.some(level => level === value.thinking);
 }
 export const loadConfig = (dir: string) => parseConfig(dir, JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')));
 function parseConfig(dir: string, value: unknown): ProfileConfig {
-  if (!record(value) || !modelChoice(value.compactor) || !modelChoice(value.subagent) || value.main !== undefined && !modelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
+  if (!record(value) || !isModelChoice(value.compactor) || !isModelChoice(value.subagent) || value.main !== undefined && !isModelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
   const { compactor, subagent, main } = value;
   try { return { compactor, subagent, ...main && { main }, ...readSettings(value) }; }
   catch (error) { throw new Error(`Invalid profile config: ${dir}/config.json: ${error instanceof Error ? error.message : String(error)}`); }
@@ -101,7 +102,7 @@ export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'main') throw new Error('The main model follows Pi: pick it there (RPC set_model), and Pi saves it to the profile.');
     if (key === 'compactor' || key === 'subagent') {
-      if (!modelChoice(value)) throw new Error(`${key} must be { provider, model, thinking }, thinking one of ${THINKING.join(', ')}.`);
+      if (!isModelChoice(value)) throw new Error(`${key} must be { provider, model, thinking }, thinking one of ${THINKING.join(', ')}.`);
       continue;
     }
     const setting = SETTING_KEYS.find(known => known === key);
@@ -131,7 +132,7 @@ export class ProfileBusyError extends Error {
   constructor(readonly owner: string) { super(`Profile already running: ${owner}`); }
 }
 /** POSIX keeps a socket file in the profile itself, so every Pi on the profile finds the same one whatever its TMPDIR, and Git skips it. Windows has no Unix sockets, so the profile path is hashed into a named pipe in the machine-wide pipe namespace. */
-export function profileSocket(dir: string, purpose: 'lock' | 'windows' = 'lock') {
+export function profileSocket(dir: string, purpose: 'lock' | 'windows' | 'remote' = 'lock') {
   if (!isWindows) return join(dir, `${purpose}.sock`);
   // Hash the directory's real identity, so another casing, a junction or a symlink to the same profile finds the same pipe.
   let identity = resolve(dir); try { identity = realpathSync.native(identity); } catch {}
@@ -155,11 +156,13 @@ function existingSocket(path: string): { stat: Stats; removable: true } | { remo
 /** Removes a dead socket left by a previous owner. */
 export function removeStaleSocket(path: string) { if (existingSocket(path)?.removable) unlinkSync(path); }
 
-/** Asks the current owner who holds the socket; nothing answering means the entry is stale, and a socket or pipe that is gone (ENOENT) means nobody holds it. */
-function readOwner(path: string) {
+type Probe = 'owner' | 'liveness';
+/** Only lock.sock sends an owner description. For other sockets a successful connection proves liveness. */
+function readOwner(path: string, probe: Probe = 'owner') {
   return new Promise<string | undefined>((resolve, reject) => {
     const socket = createConnection(path); let message = '';
     socket.setTimeout(1500, () => { socket.destroy(); reject(new Error('Profile lock did not respond; refusing to steal it.')); });
+    if (probe === 'liveness') socket.once('connect', () => { socket.destroy(); resolve('another Pi instance'); });
     socket.on('data', data => { message += data.toString(); });
     socket.on('end', () => resolve(message || 'another Pi instance'));
     socket.on('error', e => { if ('code' in e && (e.code === 'ECONNREFUSED' || e.code === 'ENOENT')) resolve(undefined); else reject(e); });
@@ -185,8 +188,13 @@ export async function profileOwner(dir: string): Promise<Owner | undefined> {
 
 /** OS-owned socket lifetime, no timeout-based stealing of a busy profile. */
 export async function lockProfile(dir: string, description: string) {
-  const socketPath = profileSocket(dir); checkSocketPath(socketPath);
   const server = createServer(socket => { socket.on('error', () => socket.destroy()); socket.end(description); });
+  return bindSocket(server, profileSocket(dir));
+}
+
+/** Bind exclusively before opening state. Only replace a socket if connecting confirms it is stale. */
+export async function bindSocket(server: Server, socketPath: string, probe: Probe = 'owner') {
+  checkSocketPath(socketPath);
   const listen = () => new Promise<void>((resolve, reject) => {
     const failed = (error: Error) => { server.off('listening', ready); reject(error); };
     const ready = () => { server.off('error', failed); resolve(); };
@@ -197,7 +205,7 @@ export async function lockProfile(dir: string, description: string) {
     if (!(error instanceof Error) || !('code' in error) || error.code !== 'EADDRINUSE') throw error;
     const before = existingSocket(socketPath);
     if (!before) throw new Error('Profile lock changed; try again.');
-    const owner = await readOwner(socketPath);
+    const owner = await readOwner(socketPath, probe);
     if (owner !== undefined) throw new ProfileBusyError(owner);
     // Nothing answered, so the entry is stale. POSIX leaves a file behind that can be removed; a Windows pipe disappears with its owner, so rebinding is the whole cleanup.
     if (before.removable) {

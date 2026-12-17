@@ -9,15 +9,19 @@ import { checkPatch, loadConfig, lockProfile, patchConfigFile, ProfileBusyError,
 /** `register` and `handoff` are a window whose agent runs in its own process (an RPC host's): it registers once it has a request,
  * and `handoff` ends it with the handoff it wrote. A window that drops its connection without one ended without /complete.
  * Its `spawn`, `tell` and `models` are its agent's tools, run here; its subagents' reports come back as `message` events. */
-const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'stop', 'resume', 'withdraw', 'complete', 'register', 'handoff', 'configure', 'resume-cut-off', 'spawn', 'tell', 'models', 'completing',
-  'import-start', 'import-pause', 'import-resume', 'import-discard'] as const;
+const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'stop', 'resume', 'withdraw', 'complete', 'register', 'handoff', 'configure', 'resume-cut-off', 'spawn', 'spawn-machine', 'machines', 'zoom', 'tell', 'models', 'completing',
+  'generate-title', 'import-start', 'import-start-model', 'import-start-entries', 'import-pause', 'import-resume', 'import-resume-model', 'import-discard'] as const;
 export type Action = typeof ACTIONS[number];
 const isAction = (value: unknown): value is Action => ACTIONS.some(action => action === value);
 /** An app's import requests: pi-optchat/files' startImport (with its selection) and controlImport. */
 export type ImportAction = Extract<Action, `import-${string}`>;
 export const isImportAction = (action: Action): action is ImportAction => action.startsWith('import-');
-/** `from: 'agent'`: a window's agent sent this `tell-main` (its tell_main tool), not the user. */
-interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; activeOnly?: boolean; from?: 'agent' }
+/** `from: 'agent'`: a window's agent sent this `tell-main` (its tell_main tool), not the user.
+ * `undelivered`/`unread`: on `handoff`, messages queued for a completing remote window that its agent never read. */
+interface Request {
+  kind: 'request'; id: number; action: Action; text?: string; cwd?: string; activeOnly?: boolean; from?: 'agent';
+  undelivered?: string[]; unread?: string[];
+}
 interface Reply { kind: 'reply'; id: number; error?: string; text?: string }
 /** A tool the subagent is running right now, with its streamed output so far. */
 export interface LiveTool { id: string; name: string; args: unknown; output?: unknown; started: number }
@@ -43,6 +47,7 @@ const isLive = (value: unknown): value is LiveState => record(value) && typeof v
   && Array.isArray(value.tools) && value.tools.every(t => record(t) && typeof t.id === 'string' && typeof t.name === 'string' && typeof t.started === 'number')
   && (value.agents === undefined || typeof value.agents === 'number')
   && (value.queued === undefined || Array.isArray(value.queued) && value.queued.every(text => typeof text === 'string'));
+export const isStringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === 'string');
 function parse(value: unknown): Frame {
   if (!record(value)) throw new Error('Invalid window message');
   const name = value.name, action = value.action, from = value.from;
@@ -55,28 +60,40 @@ function parse(value: unknown): Frame {
     return { kind: 'reply', id: value.id, error: value.error, text: value.text };
   if (value.kind === 'request' && isAction(action)
     && (value.text === undefined || typeof value.text === 'string') && (value.cwd === undefined || typeof value.cwd === 'string')
-    && (value.activeOnly === undefined || typeof value.activeOnly === 'boolean'))
-    return { kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd, activeOnly: value.activeOnly as boolean | undefined, from: value.from === 'agent' ? 'agent' : undefined };
+    && (value.activeOnly === undefined || typeof value.activeOnly === 'boolean')
+    && (value.undelivered === undefined || isStringList(value.undelivered))
+    && (value.unread === undefined || isStringList(value.unread)))
+    return { kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd, activeOnly: value.activeOnly as boolean | undefined, from: value.from === 'agent' ? 'agent' : undefined,
+      ...(value.undelivered ? { undelivered: value.undelivered } : {}), ...(value.unread ? { unread: value.unread } : {}) };
   throw new Error('Invalid window message');
 }
 
+const MAX_FRAME = 4_000_000;
 /** Local JSONL protocol, bounded before parsing. On POSIX the socket file is mode 0600, so only its OS user can connect; a Windows named pipe has no file permissions, so its hashed profile name is the only separation. */
 export function wire(socket: Socket, receive: (frame: Frame) => void) {
-  let buffer = '';
-  socket.setEncoding('utf8');
+  let chunks: Buffer[] = [], size = 0;
   socket.on('error', () => {});
-  socket.on('data', (text: string) => {
-    buffer += text;
-    if (buffer.length > 4_000_000) { socket.destroy(); return; }
-    let newline: number;
-    while ((newline = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+  socket.on('data', (raw: Buffer | string) => {
+    const chunk = typeof raw === 'string' ? Buffer.from(raw) : raw;
+    let start = 0;
+    for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+      if (socket.destroyed) return;
+      const part = chunk.subarray(start, end);
+      if (size + part.length > MAX_FRAME) { chunks = []; size = 0; socket.destroy(); return; }
+      const line = chunks.length ? Buffer.concat([...chunks, part], size + part.length).toString('utf8') : part.toString('utf8');
+      chunks = []; size = 0;
       try { receive(parse(JSON.parse(line))); } catch { socket.destroy(); return; }
+    }
+    if (start < chunk.length && !socket.destroyed) {
+      const tail = start ? chunk.subarray(start) : chunk;
+      size += tail.length;
+      if (size > MAX_FRAME) { chunks = []; size = 0; socket.destroy(); return; }
+      chunks.push(tail);
     }
   });
   return (frame: Frame) => {
     if (socket.destroyed) return;
-    if (socket.writableLength > 4_000_000) { socket.destroy(); return; }
+    if (socket.writableLength > MAX_FRAME) { socket.destroy(); return; }
     socket.write(JSON.stringify(frame) + '\n');
   };
 }
@@ -106,14 +123,17 @@ export async function connectWindow(directory: string, event: (event: WindowEven
   });
   socket.setTimeout(0);
   return {
-    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean; limit?: number; from?: 'agent' } = {}) {
+    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean; limit?: number; from?: 'agent'; undelivered?: string[]; unread?: string[] } = {}) {
       if (socket.destroyed) throw new Error('The original Pi window is disconnected');
       const limit = options.limit ?? 256_000;
       if (text && text.length > limit) throw new Error(`Connected-window messages are limited to ${limit.toLocaleString('en')} characters`);
       const id = next++;
       return await new Promise<string | undefined>((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); reject(new Error('Owner response timed out; closing this connection')); socket.destroy(); }, options.timeout ?? 120_000);
-        pending.set(id, { resolve, reject, timer }); send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly, from: options.from });
+        pending.set(id, { resolve, reject, timer });
+        send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly, from: options.from,
+          ...(options.undelivered?.length ? { undelivered: options.undelivered } : {}),
+          ...(options.unread?.length ? { unread: options.unread } : {}) });
       });
     },
     close() { socket.destroy(); },
@@ -160,6 +180,15 @@ export async function attachAgent(profileDirectory: string, id: string, event: (
   };
 }
 export type AttachedAgent = Awaited<ReturnType<typeof attachAgent>>;
+
+export interface WindowTitleOptions { mode: 'initial' | 'regenerate'; previousTitle?: string }
+/** Ask the profile owner to name a connected conversation from its saved transcript. Returns the saved title, or
+ * undefined if there is no usable evidence or title. A failed request leaves the existing title alone. */
+export async function generateWindowTitle(profileDirectory: string, id: string, options: WindowTitleOptions) {
+  const connection = await connectWindow(profileDirectory, () => {}, () => {});
+  try { return await connection.request('generate-title', JSON.stringify({ ...options, id })); }
+  finally { connection.close(); }
+}
 
 /**
  * Resumes the subagents the profile's last Pi close or crash cut off, in the Pi that owns it now, and tells its main agent once,

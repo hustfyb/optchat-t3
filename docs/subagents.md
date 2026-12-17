@@ -4,8 +4,10 @@ The README covers the basics. This page has the rest.
 
 ## What a child gets
 
-- The profile's memory view (frozen at launch), its instructions, read-only `zoom`/`date`, and normal coding tools plus your installed extensions (except pi-optchat itself).
+- The profile's memory view, its instructions, read-only `zoom`/`date`, and normal coding tools plus your installed extensions (except pi-optchat itself).
 - The Pi built-in extensions the main session loaded: MCP, codemode and tool search.
+
+The view stays the same between requests so the model can reuse its prompt cache. If more than an hour has passed since the child's last successful response (or launch if it hasn't replied yet), the next request refreshes the view without changing the task or transcript.
 
 ### MCP servers
 
@@ -33,7 +35,7 @@ Each child reports to its parent as soon as it finishes, as one message starting
 
 - A failed child reports its error text.
 - A child whose request aborts with no stop (a provider abort) still reports `Task aborted: ...`.
-- A stopped child's report says who stopped it (you, the agent that started it, or Pi closing while it was paused) and that `tell` resumes it, followed by its last message when it has one.
+- A stopped child's report says who stopped it (you, its parent, or Pi closing while it was paused) and that `tell` resumes it, followed by its last message when it has one.
 
 ### Grouped reports
 
@@ -55,7 +57,24 @@ In the main chat, subagent messages and reports appear in a dark grey box labell
 
 Every report ends with `Full chat: zoom("<id>")`, so the agent can check it against what the child actually did. The report box leaves this trailer out.
 
-`zoom` with a run ID returns that child's chat so far as `kind|text` lines: its task without the memory view, replies, tool calls, tool results cut to their first and last ~500 characters, and what it was told. It comes in 25,000-character pages that say which `offset` to go on from. It works on running children too. A subagent can read only its own descendants' chats, as with `tell`.
+`zoom` with a run ID returns that child's chat so far as `kind|text` lines: its task without the memory view, replies, tool calls, tool results cut to their first and last ~500 characters, and what it was told. It comes in 25,000-character pages that say which `offset` to go on from. It works on running children too. A subagent can read its descendants' and siblings' chats, but not a sibling's children.
+
+### Hand work to a new parent
+
+`spawn({ tasks: [{ task: "Once both reviews finish, address the findings and run the tests." }], adopt: ["aabbccdd", "11223344"] })` starts one coordinator. It receives the workers' IDs and states before its first turn. It can `tell` them, gets their `tell_parent` messages and reports, and waits for them automatically. The old parent stops waiting for them. Messages already sent stay where they went.
+
+- Pick distinct subagents in your own subtree, not connected windows. Each moves with its descendants, so only list the roots. The new tree must fit **Subagent levels** (at least 2), and the coordinator uses an active slot.
+- A result already sent to the old parent is copied into the coordinator's prompt; that finished run keeps its original parent. A worker that finishes during launch reports directly to the coordinator. If launch fails, the old parent keeps the workers.
+- With **Group subagent reports** on, workers still running form a new group in the order listed. The old group delivers as soon as its remaining members are done. Paused workers wait for guidance and report separately after resuming.
+- Ownership survives a restart. As for other nested runs, groups do not: the resumed parent is told which children were cut off and can resume them with `tell`.
+
+Main can also hand work to an **open connected window**: `tell({ id: "<window id>", message: "Please coordinate these reviews.", adopt: ["aabbccdd", "11223344"] })`. This uses no extra slot or level. The window gets the message, takes over the selected subtrees, and can resume finished agents with `tell`. Unfinished work returns to Main when the window ends. Pick agents on one machine per call: a Home window can manage local or remote work, while a remote window can only take work on its own machine.
+
+### Siblings
+
+Subagents started together see each other's IDs and short task labels just after the shared memory view. `peers()` lists active siblings (including paused ones) across spawns, with their state and working directory. A sibling is another subagent of the same parent run, or another direct child of the main agent. Connected windows aren't siblings.
+
+This is read-only: a sibling can use `zoom` with a known ID even after the other finishes, but siblings cannot guide or resume each other with `tell`.
 
 ## The "agents at work" status line
 
@@ -87,14 +106,14 @@ It lists the id and the first words of each task, so the main agent knows what i
 
 ## Levels and limits
 
-- By default only the main agent and connected windows start subagents (a window you talk to counts as the main chat, so its subagents are level 1). Set **Subagent levels** in `/optchat settings` to let them delegate further (3 means child, grandchild, great-grandchild).
+- **Subagent levels** defaults to 3: child, grandchild, great-grandchild. Subagents started by the main chat or a connected window are level 1. Set the limit to 1 in `/optchat settings` to disable nesting.
 - **Max active agents** (8 by default) caps how many agents can be active per profile, including parents waiting on descendants.
 - Going over a limit returns an error; there is no queue.
 
 ## Stopping and restarts
 
 - Stopping an agent stops its whole subtree. A failed parent stops its descendants.
-- Agents run inside the Pi process. Closing Pi stops them; there is no detached mode.
+- Local agents run inside the Pi process. Closing Pi stops them.
 - Subagents that were working when Pi closed, crashed or `/reload`ed are resumed from their saved transcripts when the profile next opens in interactive Pi, and the main agent is told which.
 - Headless `pi -p` doesn't resume them; they wait for the next interactive start.
 - `--mode rpc` doesn't resume them by itself either: its host asks its user, then resumes them with `resumeCutOff` from `pi-optchat/files`.
@@ -103,3 +122,11 @@ It lists the id and the first words of each task, so the main agent knows what i
 ## Long subagent turns
 
 Subagent transcripts aren't in the summary tree, so subagents use Pi's own compaction instead of the Turn refresh threshold, starting at about the same point.
+
+## Remote machines
+
+When a [machine bridge](remote-agents.md) attaches machines to the profile, Main and connected windows on Home see their names and a `machine` parameter on `spawn`. Both appear or disappear on the next turn, without restarting Pi. The choice applies to the entire batch. An unknown machine or unsupported window owner errors rather than starting the work locally. Set `cwd` for the **remote** filesystem; the worker's launch directory is the default.
+
+Remote subagents keep working when Home goes offline and report back on reconnect. With nesting enabled, a remote subagent can receive reports and start follow-up work on the same machine without waiting for Home.
+
+Each worker enforces the profile's agent limit independently, including its nested subagents. Descendants stay on that machine; `peers` and `adopt` don't cross machines. For remote adoption specify the same machine as the agents being adopted. Home can `tell`, stop, delete and read pages of their chats over the link. Active remote work blocks importing into the profile, not closing Home.

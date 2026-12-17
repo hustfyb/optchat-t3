@@ -1,12 +1,15 @@
 import { chmodSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
+import { Type } from 'typebox';
 import { Value } from 'typebox/value';
-import { INTERRUPTED, TASKS, type Children } from './agents.ts';
+import { HOME_SPAWN, INTERRUPTED, type Children } from './agents.ts';
+import { PAGE } from './core/memory.ts';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { record } from './core/cache.ts';
 import { checkPatch, checkSocketPath, isWindows, profileSocket, removeStaleSocket, type ConfigPatch } from './profiles.ts';
 import { textContent } from './transcript.ts';
 import { isActiveRun, isRemoteWindow, type RunInfo } from './runs.ts';
+import type { createWindowTitler } from './window-title.ts';
 import { HANDOFF_REQUEST } from './prompts.ts';
 import { connectWindow, isAssistant, isImportAction, wire, type Action, type ImportAction, type AttachableAgent, type LiveState, type WindowMessage } from './window-client.ts';
 import type { AssistantMessage, UserMessage } from '@earendil-works/pi-ai';
@@ -15,6 +18,9 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 /** What a registered window may still ask: its agent and conversation are its own, its subagents run here. The reply to
  * `register` lists them, so a window knows what an older owner can't do. */
 const REMOTE_ACTIONS: readonly Action[] = ['handoff', 'tell-main', 'spawn', 'tell', 'models', 'completing'];
+const ZOOM = Type.Object({ id: Type.String({ pattern: '^[\\w-]+$' }), page: Type.Object({
+  offset: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: PAGE })),
+}) });
 const SHORTENED = '\n[Display shortened; full text is saved in the transcript.]';
 /** Stays under the 4 MB frame bound even when JSON escapes some characters. */
 const ANSWER_LIMIT = 1_000_000;
@@ -36,7 +42,15 @@ const fits = (value: unknown) => { try { return JSON.stringify(value).length < 1
 
 /** Call only while holding the profile lock. The owner hosts every child session. */
 export async function serveWindows(directory: string, children: Children, available: () => boolean,
-  report: (text: string) => Promise<void>, configure?: (patch: ConfigPatch) => void, importer?: (action: ImportAction, selection: string) => Promise<void>) {
+  report: (text: string) => Promise<void>, { configure, importer, generateTitle, worker }: {
+    worker?: { keepAlive(): () => void };
+    configure?: (patch: ConfigPatch) => void;
+    importer?: (action: ImportAction, selection: string) => Promise<void>;
+    generateTitle?: ReturnType<typeof createWindowTitler>;
+  } = {}) {
+  const actions: readonly Action[] = worker ? REMOTE_ACTIONS : [...REMOTE_ACTIONS, 'spawn-machine', 'machines'];
+  // `zoom` runs on its own socket; `handoff-meta` advertises undelivered/unread fields on handoff frames.
+  const capabilities = [...actions, 'zoom', 'handoff-meta'].join(' ');
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
   removeStaleSocket(path); // A previous owner can no longer hold the profile lock.
   const ready = () => { if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready'); };
@@ -52,9 +66,18 @@ export async function serveWindows(directory: string, children: Children, availa
     // just reads a finished agent), until the agent is live again. `closing`: the view takes nothing more.
     let phase: 'open' | 'finished' | 'closing' = 'open';
     let finalMessages: AgentMessage[] | undefined;
+    const isLive = (id: string) => {
+      const info = children.history.records.get(id);
+      return children.live(id) || info?.machine && isActiveRun(info);
+    };
     const controller = new AbortController();
     let queue = Promise.resolve();
-    const track = (promise: Promise<void>) => { work.add(promise); void promise.finally(() => work.delete(promise)).catch(() => {}); };
+    const track = (promise: Promise<void>) => {
+      // Includes the connection itself (even an empty window), its cleanup and any work that outlives it.
+      const release = worker?.keepAlive();
+      work.add(promise);
+      void promise.finally(() => { work.delete(promise); release?.(); }).catch(() => {});
+    };
     // Esc, Alt+Up and stop reply once the abort has started, not when it ends, so a tool that ignores it can't hold up this window.
     // A refusal is thrown before the abort starts, so it is already settled and wins the race.
     const started = <T>(action: Promise<T>) => { track(action.then(() => {})); return Promise.race([action, undefined]); };
@@ -69,6 +92,12 @@ export async function serveWindows(directory: string, children: Children, availa
                 && (info.state === 'running' || info.state === 'waiting' || info.state === 'paused'))
               .map(info => ({ id: info.id, task: info.task.slice(0, 200), title: info.title, state: info.state })) : [];
             send({ kind: 'reply', id: frame.id, text: JSON.stringify(agents) }); return;
+          } else if (frame.action === 'zoom') {
+            ready();
+            const args: unknown = JSON.parse(frame.text ?? 'null');
+            if (!Value.Check(ZOOM, args)) throw new Error('An agent ID and page are required');
+            const transcript = await children.page(args.id, args.page, controller.signal);
+            send({ kind: 'reply', id: frame.id, text: transcript?.page }); return;
           } else if (frame.action === 'configure') {
             // Another app's settings change (pi-optchat/files' updateConfig), checked again here and applied as the settings page does.
             if (!configure) throw new Error('This Pi takes no settings changes');
@@ -77,6 +106,14 @@ export async function serveWindows(directory: string, children: Children, availa
             try { patch = JSON.parse(frame.text ?? ''); } catch { patch = undefined; }
             checkPatch(patch);
             configure(patch);
+          } else if (frame.action === 'generate-title') {
+            if (child || !generateTitle) throw new Error('This connection cannot generate titles');
+            ready();
+            const request: unknown = JSON.parse(frame.text ?? '{}');
+            if (!record(request) || typeof request.id !== 'string' || (request.mode !== 'initial' && request.mode !== 'regenerate')
+              || (request.previousTitle !== undefined && typeof request.previousTitle !== 'string')) throw new Error('Invalid window title request');
+            const text = await generateTitle(request.id, { mode: request.mode, previousTitle: request.previousTitle }, controller.signal);
+            send({ kind: 'reply', id: frame.id, text }); return;
           } else if (frame.action === 'resume-cut-off') {
             // An RPC host's go-ahead for what interactive Pi does at every start (see index.ts).
             ready();
@@ -110,10 +147,12 @@ export async function serveWindows(directory: string, children: Children, availa
             if (!isRemoteWindow(window)) throw new Error('Invalid window registration');
             await children.adopt(window);
             child = window.id; remote = true;
-            // Its subagents' reports and messages: the window's agent gets them as it would a report (rpc-window.ts).
-            // Cut to fit a frame: the head names the agent, whose whole chat zoom reads.
-            disconnect = children.connectWindow(child, text => { send({ kind: 'event', name: 'message', text: shorten(text, ANSWER_LIMIT) }); return !socket.destroyed; });
-            send({ kind: 'reply', id: frame.id, text: REMOTE_ACTIONS.join(' ') }); return;
+            // Its subagents' reports and main-agent guidance: the window's agent gets them as it would a report (rpc-window.ts).
+            // Cut to fit a frame: the head names the agent, whose whole chat zoom reads. A window already in /complete takes neither.
+            if (!window.completing) {
+              disconnect = children.connectWindow(child, text => { send({ kind: 'event', name: 'message', text: shorten(text, ANSWER_LIMIT) }); return !socket.destroyed; }, { receives: !!window.receives });
+            }
+            send({ kind: 'reply', id: frame.id, text: capabilities }); return;
           } else if (frame.action === 'start') {
             if (child) throw new Error('This window already has a conversation');
             ready();
@@ -123,14 +162,17 @@ export async function serveWindows(directory: string, children: Children, availa
             send({ kind: 'event', name: 'started', text: child });
           } else {
             if (!child) throw new Error('Send your first request to start a conversation');
-            if (remote && !REMOTE_ACTIONS.includes(frame.action)) throw new Error('This window runs its own agent');
-            if (!remote && frame.action !== 'tell-main' && REMOTE_ACTIONS.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
-            if (frame.action === 'spawn') {
+            if (remote && !actions.includes(frame.action)) throw new Error('This window runs its own agent');
+            if (!remote && frame.action !== 'tell-main' && actions.includes(frame.action)) throw new Error(`Only a window running its own agent asks for ${frame.action}`);
+            if (frame.action === 'spawn' || frame.action === 'spawn-machine') {
               ready();
               let tasks: unknown;
               try { tasks = JSON.parse(frame.text ?? ''); } catch { tasks = undefined; }
-              if (!Value.Check(TASKS, tasks) || !frame.cwd) throw new Error('Tasks and a working directory are required');
-              send({ kind: 'reply', id: frame.id, text: await children.start(tasks, frame.cwd, controller.signal, child) }); return;
+              // Ordinary spawns still use the bare tasks array, including with older owners.
+              const args = Array.isArray(tasks) ? { tasks } : tasks;
+              if (!Value.Check(HOME_SPAWN, args) || !frame.cwd) throw new Error('Tasks and a working directory are required');
+              if ((frame.action === 'spawn-machine') !== (args.machine !== undefined)) throw new Error('Machine spawns require spawn-machine and a machine name');
+              send({ kind: 'reply', id: frame.id, text: await children.start(args.tasks, frame.cwd, controller.signal, child, args.adopt, args.machine) }); return;
             }
             if (frame.action === 'tell') {
               ready(); // It may resume a finished child.
@@ -139,13 +181,15 @@ export async function serveWindows(directory: string, children: Children, availa
               if (!record(tell) || typeof tell.id !== 'string' || typeof tell.message !== 'string') throw new Error('An agent ID and a message are required');
               send({ kind: 'reply', id: frame.id, text: await children.guide(child, tell.id, tell.message) }); return;
             }
-            // /complete has begun: from now on its subagents report to the main chat, as once it has ended.
-            if (frame.action === 'completing') { disconnect?.(); send({ kind: 'reply', id: frame.id }); return; }
+            // /complete has begun: from now on its subagents report to the main chat, and tell refuses guidance.
+            if (frame.action === 'completing') { disconnect?.(); children.markCompleting(child); send({ kind: 'reply', id: frame.id }); return; }
+            if (frame.action === 'machines') { send({ kind: 'reply', id: frame.id, text: JSON.stringify(children.remote?.machines ?? []) }); return; }
             if (frame.action === 'models') { send({ kind: 'reply', id: frame.id, text: children.models(frame.text || undefined) }); return; }
             if (frame.action === 'handoff') {
               phase = 'closing';
+              const text = frame.text?.trim() || undefined;
               // Delivered (or saved for the next start) before the reply, so the window queues it if this owner fails it.
-              await children.endRemote(child, 'complete', frame.text?.trim() || undefined);
+              await children.endRemote(child, 'complete', { text, undelivered: frame.undelivered, unread: frame.unread });
               send({ kind: 'reply', id: frame.id }); return;
             }
             if (frame.action === 'answer') {
@@ -155,15 +199,21 @@ export async function serveWindows(directory: string, children: Children, availa
               send({ kind: 'reply', id: frame.id, text }); return;
             }
             // Esc and Alt+Up in the window, as agent-view.ts does them in the main one.
-            if (frame.action === 'interrupt') { send({ kind: 'reply', id: frame.id, text: await started(children.interrupt(child)) }); return; }
+            if (frame.action === 'interrupt') {
+              const action = children.interrupt(child);
+              const text = await (children.history.records.get(child)?.machine ? action : started(action));
+              send({ kind: 'reply', id: frame.id, text }); return;
+            }
             // The Agents page's stop: the agent and its own agents end, and its report says the user stopped it.
             if (frame.action === 'stop') {
               if (!attached) throw new Error('Only an agent you attached to stops from here; /complete ends this conversation');
-              await started(children.stop(child)); send({ kind: 'reply', id: frame.id }); return;
+              if (children.history.records.get(child)?.machine) await children.stop(child);
+              else await started(children.stop(child));
+              send({ kind: 'reply', id: frame.id }); return;
             }
             if (frame.action === 'resume') {
               // Checked against the agent, not the view, which notices a finish only at its next tick.
-              if (!attached || children.live(child)) throw new Error(`Only a finished agent you attached to resumes; ${child} is running, so say reaches it`);
+              if (!attached || isLive(child)) throw new Error(`Only a finished agent you attached to resumes; ${child} is running, so say reaches it`);
               ready();
               await children.resumeByUser(child, frame.text ?? '');
               phase = 'open'; finalMessages = undefined; // As the next tick would, so a say right after this one is taken.
@@ -222,7 +272,7 @@ export async function serveWindows(directory: string, children: Children, availa
     const timer = setInterval(() => {
       if (!child || remote || socket.destroyed || phase === 'closing') return;
       // Whoever resumed a finished agent (this view, another one, or the main agent's tell), the view follows it again from where it left off.
-      if (phase === 'finished') { if (!children.live(child)) return; phase = 'open'; finalMessages = undefined; }
+      if (phase === 'finished') { if (!isLive(child)) return; phase = 'open'; finalMessages = undefined; }
       const live = children.live(child), info = children.history.records.get(child);
       if (!info) {
         // Deleted from the Agents page: end the window (and a headless join) instead of leaving it waiting forever.

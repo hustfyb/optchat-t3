@@ -23,7 +23,7 @@ import type { Report, ReportOptions } from './pending-reports.ts';
 import type { ModelChoice, ProfileConfig } from './profiles.ts';
 import { cachePayload } from './core/cache.ts';
 import { childInput, formatWindowOpened, splitChildTask } from './core/messages.ts';
-import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+import { alive, markForRestart, runMessages, windowEntries, placement, requireLocal, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, isSibling, isSuggestionRun, isSuggestionWindow, transition, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type Guidance, type RemoteHandoff, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { Adoption, type WindowDestination } from './adoption.ts';
 import { ReportBatch, type ChildReport, type HoldReports } from './report-batch.ts';
 import { atomicWrite } from './store.ts';
@@ -1236,7 +1236,7 @@ export class Children {
     const { id, cwd, task } = window;
     const opening = parseSkillBlocks(task)?.body ?? task;
     const byAgent = AGENT_OPENED_WINDOW.test(opening);
-    if (this.registerWindow(window) && announce) await this.report(formatWindowOpened({
+    if (this.registerWindow(window) && announce && !isSuggestionWindow(window)) await this.report(formatWindowOpened({
       agent: id, by: byAgent ? 'agent' : 'user', cwd, task: byAgent ? opening : task, external: true,
     }), { quiet: true });
   }
@@ -1314,6 +1314,8 @@ export class Children {
   private async deliverHandoff(run: RunInfo, live?: AgentSession, written?: string) {
     const handoff = run.handoff;
     if (!handoff || handoff.delivered) return;
+    // T3's next-message suggestion window is not a conversation to hand off: drop it instead of reporting or copying it.
+    if (isSuggestionRun(run)) { this.discardSuggestion(run); return; }
     if (!handoff.text) {
       const deferred = this.deferring.signal;
       if (!written && deferred.aborted) return;
@@ -1363,6 +1365,7 @@ export class Children {
   }
   /** A window in its own process keeps its transcript in its host's Pi sessions, which may go away: the handoff's evidence is a copy in this profile. */
   private keepTranscript(run: RunInfo) {
+    if (isSuggestionRun(run)) return;
     const from = run.window?.session;
     if (run.sessionFile || !from || !existsSync(from)) return;
     const copy = join(this.profileDirectory, 'runs', `${run.id}.jsonl`);
@@ -1375,6 +1378,13 @@ export class Children {
     // Its turns, the handoff's too, count as this profile's, as a subagent's do.
     try { this.options.usage?.backfill(SessionManager.open(copy).getEntries(), run.parentSession, 'subagent', run.id); }
     catch (error) { this.warn(`Could not record the usage of window ${run.id}: ${String(error)}`); }
+  }
+  /** T3's "suggest the next message" window leaves nothing worth keeping: no transcript copy, no handoff report, no record. */
+  private discardSuggestion(run: RunInfo) {
+    unqueueWindow(this.profileDirectory, run.id);
+    try { this.history.remove(run.id); }
+    catch (error) { this.warn(`Could not remove suggestion run ${run.id}: ${String(error)}`); }
+    this.changed();
   }
   /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
    * the provider reads it from its cache. After a restart the session is reopened from its file; a close while it reopens doesn't

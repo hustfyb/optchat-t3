@@ -75,6 +75,18 @@ export const isActiveRun = (run: RunInfo) => run.state === 'running' || run.stat
 /** A connected window belongs to its Pi process only until handoff. A machine owns its runs even after they end. */
 export const placement = (run: RunInfo) => run.machine ? 'machine' : run.window && isActiveRun(run) ? 'window' : 'here';
 
+/** T3 opens a throwaway "suggest the next message" window over a snapshot of the whole conversation (its snapshot session lives
+ * in a t3-pi-suggestion directory): its transcript would copy every inherited message, and its handoff is noise. Such a window
+ * leaves nothing to keep. */
+const SUGGESTION_SNAPSHOT = /(?:^|[\\/])t3-pi-suggestion-[^\\/]*[\\/]/;
+const SUGGESTION_TASK = /^Predict (?:the human user's|the) next message\b/;
+/** A window whose session file or task is T3's next-message suggestion prompt. */
+export const isSuggestionWindow = (window: { task: string; session?: string }) => SUGGESTION_SNAPSHOT.test(window.session ?? '') || SUGGESTION_TASK.test(window.task.trim());
+export const isSuggestionSession = (text: string) => SUGGESTION_SNAPSHOT.test(text);
+export function isSuggestionRun(run: RunInfo) {
+  return !run.machine && (!!run.connected || !!run.window) && isSuggestionWindow({ task: run.task, ...(run.window?.session ? { session: run.window.session } : {}) });
+}
+
 const suffix = '.optchat.json';
 /** Run `id`'s record in this profile, as saved; throws if it is missing or invalid. */
 export function readRun(profileDirectory: string, id: string): RunInfo {

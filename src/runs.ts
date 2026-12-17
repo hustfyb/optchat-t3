@@ -5,9 +5,9 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { atomicWrite } from './store.ts';
 import { record } from './core/cache.ts';
 import { COMPLETED_TYPE, HANDOFF_TYPE, MAIN_GUIDANCE, REPORT_TYPE, textContent } from './transcript.ts';
-import { isFinishReason, readRuns, isActiveRun, placement, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
+import { isFinishReason, readRuns, isActiveRun, isSuggestionRun, isSuggestionSession, placement, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
 
-export { isActiveRun, placement, readRun, runStates, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
+export { isActiveRun, isSuggestionRun, isSuggestionWindow, placement, readRun, runStates, type FinishReason, type Guidance, type RunInfo, type RunState } from './run-record.ts';
 
 /** How a run's reports and messages start: `[id]`, or `[id · title]` (see `HEAD` in report-message.ts). */
 export const reportHead = (run: { id: string; title?: string }) => `[${run.id}${run.title ? ` · ${run.title}` : ''}]`;
@@ -151,7 +151,6 @@ export class RunHistory {
   private readonly directory: string;
   constructor(profileDirectory: string) {
     this.directory = join(profileDirectory, 'runs');
-    const files = existsSync(this.directory) ? readdirSync(this.directory) : [];
     for (const run of readRuns(profileDirectory, warning => this.warnings.push(warning))) {
       this.records.set(run.id, run);
       if (placement(run) === 'machine') continue;
@@ -165,13 +164,19 @@ export class RunHistory {
           for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
           this.save(run);
         }
+        // T3's next-message suggestion windows copied the whole conversation into runs/: drop them now that they have ended.
+        if (isSuggestionRun(run) && !isActiveRun(run)) { this.remove(run.id); continue; }
       } catch { this.warnings.push(`Could not recover run metadata: ${run.id}`); }
     }
+    const files = existsSync(this.directory) ? readdirSync(this.directory) : [];
     const known = new Set([...this.records.values()].map(r => r.sessionFile));
     // Make pre-inspector child sessions browsable without pretending to know their parent session.
     for (const file of files.filter(f => f.endsWith('.jsonl') && !known.has(join(this.directory, f)))) {
+      const path = join(this.directory, file);
       try {
-        const manager = SessionManager.open(join(this.directory, file));
+        // A suggestion transcript left without its metadata would otherwise return as a historical child.
+        if (isSuggestionSession(readFileSync(path, 'utf8').split('\n', 1)[0])) { rmSync(path, { force: true }); continue; }
+        const manager = SessionManager.open(path);
         const messages = manager.getEntries().flatMap(e => e.type === 'message' ? [e.message] : []);
         const first = messages.find(m => m.role === 'user'), last = messages.findLast(m => m.role === 'assistant');
         const content = first?.role === 'user' ? textContent(first.content) : 'Historical child session';
